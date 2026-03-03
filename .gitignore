@@ -1,6 +1,38 @@
-.env
+# Python
 __pycache__/
-*.pyc
+*.py[cod]
+*$py.class
+*.so
+
+# Virtual environment
+venv/
+.venv/
+env/
+
+# IDE
+.vscode/
+.idea/
+*.swp
+*.swo
+
+# Secrets & config
+config.json
+.env
+
+# Logs & DB
+*.log
+*.db
+*.sqlite3
+
+# OS
+Thumbs.db
+.DS_Store
+
+# Build
+*.egg-info/
+dist/
+build/
+
+# Docs build
 bot_logic.docx
-bot_logic.md
 convert_to_docx.py
