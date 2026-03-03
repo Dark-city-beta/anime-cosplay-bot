@@ -1,0 +1,6 @@
+.env
+__pycache__/
+*.pyc
+bot_logic.docx
+bot_logic.md
+convert_to_docx.py
