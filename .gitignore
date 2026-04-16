@@ -1,0 +1,26 @@
+# Config & Secrets
+config.json
+*.session
+*.session-journal
+.env
+
+# Databases & Data
+bot_data.db
+bot_data.db-journal
+queue_data/
+downloads/
+
+# Logs
+*.log
+*.nohup.out
+nohup.out
+
+# Python
+__pycache__/
+*.pyc
+*.pyo
+venv/
+env/
+.pytest_cache/
+*:Zone.Identifier
+*.log.*
