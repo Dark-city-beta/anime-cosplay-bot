@@ -1,0 +1,8 @@
+{
+    "bot_token": "ВСТАВИТЬ_ТОКЕН_ОТ_BOTFATHER",
+    "target_channel": "@ВАШ_КАНАЛ",
+    "admin_ids": [
+        123456789
+    ],
+    "bot_username": "your_bot_username"
+}

@@ -1,26 +1,52 @@
-# Config & Secrets
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+*.pyo
+*.pyc
+
+# Virtual environment
+venv/
+.venv/
+env/
+
+# IDE
+.vscode/
+.idea/
+*.swp
+*.swo
+
+# Secrets & config
 config.json
+.env
 *.session
 *.session-journal
-.env
 
-# Databases & Data
-bot_data.db
-bot_data.db-journal
+# Logs & DB
+*.log
+*.log.*
+*.db
+*.db-journal
+*.sqlite3
 queue_data/
 downloads/
-
-# Logs
-*.log
 *.nohup.out
 nohup.out
 
-# Python
-__pycache__/
-*.pyc
-*.pyo
-venv/
-env/
-.pytest_cache/
+# Windows WSL issues
 *:Zone.Identifier
-*.log.*
+
+# OS
+Thumbs.db
+.DS_Store
+
+# Build
+*.egg-info/
+dist/
+build/
+.pytest_cache/
+
+# Docs build
+bot_logic.docx
+convert_to_docx.py
