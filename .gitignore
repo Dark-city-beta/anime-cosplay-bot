@@ -34,6 +34,12 @@ downloads/
 *.nohup.out
 nohup.out
 
+# Runtime data: fest logos uploaded by admins, local backups of code/DB
+fest_logos/
+backups/
+*.bak
+*.bak*
+
 # Windows WSL issues
 *:Zone.Identifier
 

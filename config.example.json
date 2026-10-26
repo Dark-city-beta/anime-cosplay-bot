@@ -1,0 +1,19 @@
+{
+  "api_id": 1234567,
+  "api_hash": "your_api_hash_from_my.telegram.org",
+  "phone_number": "+70000000000",
+  "openrouter_key": "sk-or-v1-...",
+  "model_name": "nvidia/nemotron-3-ultra-550b-a55b:free",
+  "model_names": [
+    "nvidia/nemotron-3-ultra-550b-a55b:free",
+    "nvidia/nemotron-3.5-super-vl:free",
+    "dots-studio/dots-3-note-preview:free",
+    "google/gemma-4-31b-it:free",
+    "recursive/flint-v1.0:free",
+    "nvidia/nemotron-3.5-lightning:free"
+  ],
+  "bot_token": "123456:ABC-your-admin-bot-token",
+  "admin_id": 123456789,
+  "target_channel": "@your_channel",
+  "source_channels": ["@source_channel"]
+}

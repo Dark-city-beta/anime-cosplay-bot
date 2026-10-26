@@ -6,6 +6,8 @@ import sys
 import logging
 import subprocess
 import traceback
+import html
+import datetime
 import aiosqlite
 from telethon import TelegramClient, events, Button
 from telethon.errors import FloodWaitError
@@ -14,8 +16,11 @@ from database import (
     get_post_by_id, delete_post, add_spam_words, get_spam_words,
     get_admin_ids, get_all_admins, add_admin, remove_admin,
     get_all_sources, get_all_sources_with_types, add_source, remove_source,
-    DB_NAME
+    DB_NAME,
+    get_upcoming_festivals, get_festival, add_festival, update_festival, delete_festival,
+    set_force_publish_fest_digest
 )
+from rewriter import prepare_telegram_text
 
 logging.basicConfig(level=logging.INFO)
 
@@ -25,11 +30,17 @@ with open("config.json", 'r', encoding='utf-8') as f:
 BOT_TOKEN = config['bot_token']
 MAIN_ADMIN_ID = config.get('admin_id')  # главный админ (резервный)
 
+BASE_DIR = os.path.dirname(__file__) or '.'
+FEST_LOGO_DIR = os.path.join(BASE_DIR, 'fest_logos')
+FEST_DEFAULT_LOGO_PATH = os.path.join(BASE_DIR, 'fest_assets', 'default_logo.jpg')
+os.makedirs(FEST_LOGO_DIR, exist_ok=True)
+
 bot = TelegramClient(
     'muza_admin_bot',
     config['api_id'],
     config['api_hash'],
-    connection_retries=10,
+    proxy=("socks5", "127.0.0.1", 8768),
+    connection_retries=None,
     retry_delay=5,
     auto_reconnect=True,
     request_retries=5
@@ -51,16 +62,56 @@ async def is_admin(user_id):
     """Проверить, является ли пользователь админом."""
     if not _admin_ids_cache:
         await load_admin_ids()
+    if user_id in _admin_ids_cache:
+        return True
+
+    # Если админа добавили во время работы бота или напрямую в БД,
+    # перечитываем список при первом промахе, чтобы доступ и кнопки появились без ребута.
+    await load_admin_ids()
     return user_id in _admin_ids_cache
 
 # Словарь для хранения состояний ввода (ожидание данных от админа)
 pending_input = {}
 
+# Админы, у которых сейчас строится карточка (защита от гонок при быстром кликании)
+_preview_busy = set()
+# Последняя карточка очереди у каждого админа: при показе новой старую удаляем,
+# чтобы в чате всегда была одна карточка
+_last_preview_msg = {}
+
 # ─── Главное меню ───
 MAIN_MENU = [
     [Button.text("📋 Очередь"), Button.text("📊 Статистика")],
-    [Button.text("🔍 Спам-слова"), Button.text("⚙️")],
+    [Button.text("🎪 Фесты"), Button.text("🔍 Спам-слова")],
+    [Button.text("⚙️")],
 ]
+MAIN_MENU_TEXT = (
+    "👋 <b>Панель управления MUZA</b>\n\n"
+    "📋 <b>Очередь</b> — обзор и модерация постов\n"
+    "📊 <b>Статистика</b> — счётчики\n"
+    "🎪 <b>Фесты</b> — список и напоминания\n"
+    "🔍 <b>Спам-слова</b> — просмотр фильтра\n"
+    "⚙️ — настройки (источники, админы)"
+)
+MAIN_MENU_TEXTS = {
+    "📋 Очередь", "📊 Статистика", "🎪 Фесты", "Фесты",
+    "🔍 Спам-слова", "⚙️", "/start", "/menu", "меню", "Меню"
+}
+
+
+async def send_main_menu(event, text=None):
+    """Отправить админское меню с reply-кнопками."""
+    await event.respond(text or MAIN_MENU_TEXT, parse_mode='html', buttons=MAIN_MENU)
+
+
+async def send_menu_to_admin(user_id, text=None):
+    """Выдать reply-клавиатуру конкретному админу, если Telegram разрешает написать ему."""
+    try:
+        await bot.send_message(user_id, text or MAIN_MENU_TEXT, parse_mode='html', buttons=MAIN_MENU)
+        return True, None
+    except Exception as exc:
+        logging.warning("cannot send main menu to admin %s: %s", user_id, exc)
+        return False, str(exc)
 
 # Подменю настроек
 SETTINGS_MENU = [
@@ -121,11 +172,21 @@ def build_post_buttons(post_id, offset, total, post_type='rewrite'):
 
 def format_post_text(post, offset, total):
     """Сформировать текст превью поста."""
-    text = post['text'] or "[Без текста — только медиа]"
-    if len(text) > 800:
-        text = text[:800] + "..."
-
     post_type = post.get('post_type', 'rewrite')
+    rewritten = post.get('rewritten_text')
+    rewrite_info = ""
+    if post_type == 'rewrite' and rewritten is not None:
+        # Показываем ровно тот текст, который уйдёт в канал
+        text = rewritten or "[Без текста — только медиа]"
+        rewrite_info = "✨ Итоговая версия поста (рерайт готов)\n"
+    else:
+        text = post['text'] or "[Без текста — только медиа]"
+        if post_type == 'rewrite':
+            rewrite_info = "⏳ Рерайт готовится — пока показан оригинал\n"
+    if len(text) > 650:
+        text = text[:650] + "..."
+    text = prepare_telegram_text(text)
+
     type_badge = "🔁 Репост" if post_type == 'repost' else "✏️ Рерайт"
 
     media_info = ""
@@ -143,91 +204,387 @@ def format_post_text(post, offset, total):
         f"📅 {post['created_at']}\n"
         f"📡 Источник: <code>{post['source']}</code>\n"
         f"{media_info}\n"
+        f"{rewrite_info}"
         f"{'─' * 30}\n\n"
     )
     return header + text
 
 
-async def send_post_preview(event, offset=0, edit=False):
-    """Отправить превью поста (новое сообщение или редактирование)."""
-    total = await get_pending_count()
-    if total == 0:
-        text = "📭 <b>Очередь пуста.</b>\nНовые посты появятся автоматически."
-        if edit:
-            try:
-                await event.delete()
-            except Exception:
-                pass
-            await event.respond(text, parse_mode='html', buttons=MAIN_MENU)
-        else:
-            await event.respond(text, parse_mode='html', buttons=MAIN_MENU)
-        return
-
-    if offset >= total:
-        offset = total - 1
-    if offset < 0:
-        offset = 0
-
-    posts = await get_pending_posts(limit=1, offset=offset)
-    if not posts:
-        text = "📭 <b>Очередь пуста.</b>"
-        if edit:
-            try:
-                await event.delete()
-            except Exception:
-                pass
-        await event.respond(text, parse_mode='html', buttons=MAIN_MENU)
-        return
-
-    post = posts[0]
-    preview_text = format_post_text(post, offset, total)
-    buttons = build_post_buttons(post['id'], offset, total, post.get('post_type', 'rewrite'))
-
-    # При навигации удаляем старое сообщение (edit не может сменить медиа)
+async def drop_old_preview(event, edit):
+    """Удалить прежнюю карточку админа: ту, где нажали кнопку, и последнюю показанную."""
+    ids = set()
     if edit:
-        try:
-            await event.delete()
-        except Exception:
-            pass
+        query = getattr(event, 'query', None)
+        if getattr(query, 'msg_id', None):
+            ids.add(query.msg_id)
+    last_id = _last_preview_msg.pop(event.sender_id, None)
+    if last_id:
+        ids.add(last_id)
+    if not ids:
+        return
+    try:
+        await bot.delete_messages(event.chat_id, list(ids))
+    except Exception as exc:
+        logging.warning("cannot delete old preview %s: %s", ids, exc)
 
-    # Всегда отправляем новое сообщение с правильным контентом
-    if post['media']:
-        first_media = post['media'][0]
-        if os.path.exists(first_media):
-            caption = preview_text[:1024]
-            await event.respond(
+
+async def send_post_preview(event, offset=0, edit=False):
+    """Показать карточку поста. Старую карточку удаляем: edit не может сменить медиа."""
+    user_id = event.sender_id
+    if user_id in _preview_busy:
+        return
+    _preview_busy.add(user_id)
+    try:
+        total = await get_pending_count()
+        if total == 0:
+            text = "📭 <b>Очередь пуста.</b>\nНовые посты появятся автоматически."
+            await drop_old_preview(event, edit)
+            await event.respond(text, parse_mode='html', buttons=MAIN_MENU)
+            return
+
+        if offset >= total:
+            offset = total - 1
+        if offset < 0:
+            offset = 0
+
+        posts = await get_pending_posts(limit=1, offset=offset)
+        if not posts:
+            text = "📭 <b>Очередь пуста.</b>"
+            await drop_old_preview(event, edit)
+            await event.respond(text, parse_mode='html', buttons=MAIN_MENU)
+            return
+
+        post = posts[0]
+        preview_text = format_post_text(post, offset, total)
+        buttons = build_post_buttons(post['id'], offset, total, post.get('post_type', 'rewrite'))
+
+        await drop_old_preview(event, edit)
+
+        # Всегда отправляем новое сообщение с правильным контентом
+        first_media = post['media'][0] if post['media'] else None
+        if first_media and os.path.exists(first_media):
+            card = await event.respond(
+                preview_text[:1024],
                 file=first_media,
-                message=caption,
                 parse_mode='html',
                 buttons=buttons
             )
         else:
-            await event.respond(preview_text, parse_mode='html', buttons=buttons)
+            card = await event.respond(preview_text, parse_mode='html', buttons=buttons)
+        _last_preview_msg[user_id] = card.id
+    finally:
+        _preview_busy.discard(user_id)
+
+
+
+
+# ══════════════════════════════════════════════════════
+#  ФЕСТЫ: форматирование, ввод и карточки
+# ══════════════════════════════════════════════════════
+
+FEST_SKIP_WORDS = {"-", "–", "—", "－", "нет", "не", "no", "skip", "пропустить", "без", "без лого", "без логотипа"}
+FEST_FIELD_LABELS = {
+    "name": "Название",
+    "description": "Описание",
+    "link": "Telegram-ссылка",
+    "date": "Дата",
+    "logo": "Логотип",
+}
+
+def html_escape(value):
+    return html.escape(str(value or ""), quote=True)
+
+def normalize_festival_link(value):
+    value = (value or "").strip()
+    if value.lower() in FEST_SKIP_WORDS:
+        return ""
+    if value.startswith("@"):
+        return "https://t.me/" + value[1:]
+    if value.startswith("t.me/"):
+        return "https://" + value
+    if value.startswith("https://t.me/") or value.startswith("http://t.me/"):
+        return value
+    if re.fullmatch(r"[A-Za-z0-9_]{4,}", value):
+        return "https://t.me/" + value
+    return value
+
+def parse_festival_date(value):
+    value = (value or "").strip()
+    formats = ("%Y-%m-%d", "%d.%m.%Y", "%Y.%m.%d", "%Y %m %d", "%d %m %Y", "%d/%m/%Y", "%Y/%m/%d")
+    for fmt in formats:
+        try:
+            return datetime.datetime.strptime(value, fmt).date().isoformat()
+        except ValueError:
+            pass
+    return None
+
+def format_festival_date(value):
+    try:
+        return datetime.date.fromisoformat(value).strftime("%d.%m.%Y")
+    except Exception:
+        return html_escape(value or "дата не указана")
+
+def festival_link_html(festival):
+    name = html_escape(festival.get("name") or "Без названия")
+    url = festival.get("telegram_url") or ""
+    if url:
+        return f'<a href="{html_escape(url)}">{name}</a>'
+    return f"<b>{name}</b>"
+
+def short_text(value, limit=420):
+    value = (value or "").strip()
+    if len(value) <= limit:
+        return value
+    return value[:limit - 3].rstrip() + "..."
+
+def festival_image_path(festival):
+    logo_path = festival.get("logo_path")
+    if logo_path and os.path.exists(logo_path):
+        return logo_path
+    if os.path.exists(FEST_DEFAULT_LOGO_PATH):
+        return FEST_DEFAULT_LOGO_PATH
+    return None
+
+async def save_festival_logo(event, festival_id=None):
+    if not event.media:
+        return None
+    path = await event.download_media(file=FEST_LOGO_DIR)
+    if not path:
+        return None
+    ext = os.path.splitext(path)[1] or ".jpg"
+    stamp = int(datetime.datetime.now().timestamp())
+    dest = os.path.join(FEST_LOGO_DIR, f"fest_{festival_id or event.sender_id}_{stamp}{ext}")
+    if os.path.abspath(path) != os.path.abspath(dest):
+        os.replace(path, dest)
+    return dest
+
+def build_festival_card_text(festival, title="🎪 Карточка феста"):
+    description = html_escape(short_text(festival.get("description") or "Описание не заполнено."))
+    link = festival_link_html(festival)
+    raw_link = festival.get("telegram_url") or "не указана"
+    logo_note = "загружен" if festival.get("logo_path") else "будет использован 3.jpg по умолчанию"
+    return (
+        f"{title}\n\n"
+        f"🏷 <b>Название:</b> {html_escape(festival.get('name') or 'не указано')}\n"
+        f"📅 <b>Дата:</b> {format_festival_date(festival.get('event_date'))}\n"
+        f"🔗 <b>Канал:</b> {html_escape(raw_link)}\n"
+        f"🖼 <b>Логотип:</b> {logo_note}\n\n"
+        f"📝 <b>Описание:</b>\n{description}\n\n"
+        f"Как будет в посте: {link}"
+    )
+
+def festival_edit_buttons(festival_id):
+    return [
+        [
+            Button.inline("✏️ Название", data=f"fest:edit:{festival_id}:name"),
+            Button.inline("📅 Дата", data=f"fest:edit:{festival_id}:date"),
+        ],
+        [
+            Button.inline("🔗 Канал", data=f"fest:edit:{festival_id}:link"),
+            Button.inline("🖼 Лого", data=f"fest:edit:{festival_id}:logo"),
+        ],
+        [Button.inline("📝 Описание", data=f"fest:edit:{festival_id}:description")],
+        [Button.inline("🗑 Удалить", data=f"fest:delete:{festival_id}")],
+        [Button.inline("◀ К списку фестов", data="fest:list")],
+    ]
+
+def festival_new_buttons():
+    return [
+        [Button.inline("✅ Готово", data="fest:save_new")],
+        [
+            Button.inline("✏️ Название", data="fest:newedit:name"),
+            Button.inline("📅 Дата", data="fest:newedit:date"),
+        ],
+        [
+            Button.inline("🔗 Канал", data="fest:newedit:link"),
+            Button.inline("🖼 Лого", data="fest:newedit:logo"),
+        ],
+        [Button.inline("📝 Описание", data="fest:newedit:description")],
+        [Button.inline("❌ Отмена", data="fest:cancel_new")],
+    ]
+
+async def send_festival_photo_or_text(event, festival, text, buttons):
+    image = festival_image_path(festival)
+    if image:
+        try:
+            await event.respond(text, file=image, parse_mode='html', buttons=buttons)
+        except Exception:
+            await bot.send_file(event.chat_id, image, caption=text, parse_mode='html', buttons=buttons)
     else:
-        await event.respond(preview_text, parse_mode='html', buttons=buttons)
+        await event.respond(text, parse_mode='html', buttons=buttons)
+
+async def show_festivals(event, edit=False):
+    today = datetime.date.today().isoformat()
+    festivals = await get_upcoming_festivals(today)
+    lines = ["🎪 <b>Фесты</b>\n"]
+    buttons = []
+    if festivals:
+        lines.append("Добавленные фестивали:")
+        for fest in festivals:
+            lines.append(f"• {festival_link_html(fest)} — <b>{format_festival_date(fest['event_date'])}</b>")
+            label = f"{fest['name'][:28]} — {format_festival_date(fest['event_date'])}"
+            buttons.append([Button.inline(label, data=f"fest:view:{fest['id']}")])
+        buttons.append([Button.inline("📢 Опубликовать дайджест сейчас", data="fest:publish_digest")])
+    else:
+        lines.append("Пока список пуст. Добавьте первый фест.")
+    buttons.append([Button.inline("➕ Добавить фест", data="fest:add")])
+    buttons.append([Button.inline("◀ В меню", data="fest:back_main")])
+    text = "\n".join(lines)
+    if edit:
+        try:
+            await event.edit(text, parse_mode='html', buttons=buttons)
+        except Exception:
+            await event.respond(text, parse_mode='html', buttons=buttons)
+    else:
+        await event.respond(text, parse_mode='html', buttons=buttons)
+
+async def show_festival_card(event, festival_id):
+    fest = await get_festival(festival_id)
+    if not fest:
+        await event.respond("⚠️ Фест не найден или уже удалён.", buttons=MAIN_MENU)
+        return
+    await send_festival_photo_or_text(event, fest, build_festival_card_text(fest), festival_edit_buttons(festival_id))
+
+async def prompt_festival_step(event, state):
+    step = state["step"]
+    if step == "name":
+        msg = "🏷 Отправьте название фестиваля."
+    elif step == "description":
+        msg = "📝 Отправьте короткое описание фестиваля. Можно написать <code>-</code>, если описания пока нет."
+    elif step == "link":
+        msg = "🔗 Отправьте ссылку на Telegram-канал фестиваля: @username или https://t.me/username. Можно <code>-</code>, если ссылки нет."
+    elif step == "logo":
+        msg = "🖼 Отправьте картинку/логотип фестиваля. Можно написать <code>-</code>, тогда будет использован 3.jpg по умолчанию."
+    elif step == "date":
+        msg = "📅 Отправьте дату проведения: <code>ГГГГ-ММ-ДД</code> или <code>ДД.ММ.ГГГГ</code>."
+    else:
+        msg = "Отправьте значение."
+    await event.respond(msg + "\n\n<i>/cancel — отменить</i>", parse_mode='html')
+
+async def show_new_festival_preview(event, state):
+    festival = dict(state.get("data") or {})
+    await send_festival_photo_or_text(event, festival, build_festival_card_text(festival, title="🎪 Новый фест — проверьте карточку"), festival_new_buttons())
+
+def festival_state_for_edit(festival_id, field):
+    return {"type": "festival_edit", "festival_id": festival_id, "step": field, "data": {}}
+
+async def handle_festival_input(event, state):
+    user_id = event.sender_id
+    text = (event.raw_text or event.text or "").strip()
+    state_type = state.get("type")
+    step = state.get("step")
+    data = dict(state.get("data") or {})
+    if state_type == "festival_new":
+        if step == "name":
+            if not text or text.startswith("/"):
+                pending_input[user_id] = state
+                await event.respond("❌ Название не должно быть пустым.")
+                return
+            data["name"] = text
+            state.update({"step": "description", "data": data})
+            pending_input[user_id] = state
+            await prompt_festival_step(event, state)
+            return
+        if step == "description":
+            data["description"] = "" if text.lower() in FEST_SKIP_WORDS else text
+            state.update({"step": "link", "data": data})
+            pending_input[user_id] = state
+            await prompt_festival_step(event, state)
+            return
+        if step == "link":
+            data["telegram_url"] = normalize_festival_link(text)
+            state.update({"step": "logo", "data": data})
+            pending_input[user_id] = state
+            await prompt_festival_step(event, state)
+            return
+        if step == "logo":
+            if event.media:
+                logo_path = await save_festival_logo(event)
+                if not logo_path:
+                    pending_input[user_id] = state
+                    await event.respond("❌ Не получилось скачать картинку. Отправьте ещё раз или напишите <code>-</code>.", parse_mode='html')
+                    return
+                data["logo_path"] = logo_path
+            elif text.lower() in FEST_SKIP_WORDS:
+                data["logo_path"] = None
+            else:
+                pending_input[user_id] = state
+                await event.respond("❌ Отправьте картинку или напишите <code>-</code> для лого по умолчанию.", parse_mode='html')
+                return
+            state.update({"step": "date", "data": data})
+            pending_input[user_id] = state
+            await prompt_festival_step(event, state)
+            return
+        if step == "date":
+            event_date = parse_festival_date(text)
+            if not event_date:
+                pending_input[user_id] = state
+                await event.respond("❌ Не понял дату. Пример: <code>2026-10-05</code> или <code>05.10.2026</code>.", parse_mode='html')
+                return
+            data["event_date"] = event_date
+            state.update({"step": "confirm", "data": data})
+            pending_input[user_id] = state
+            await show_new_festival_preview(event, state)
+            return
+    if state_type == "festival_edit":
+        festival_id = state.get("festival_id")
+        fest = await get_festival(festival_id)
+        if not fest:
+            pending_input.pop(user_id, None)
+            await event.respond("⚠️ Фест уже удалён.", buttons=MAIN_MENU)
+            return
+        updates = {}
+        if step == "name":
+            if not text or text.startswith("/"):
+                pending_input[user_id] = state
+                await event.respond("❌ Название не должно быть пустым.")
+                return
+            updates["name"] = text
+        elif step == "description":
+            updates["description"] = "" if text.lower() in FEST_SKIP_WORDS else text
+        elif step == "link":
+            updates["telegram_url"] = normalize_festival_link(text)
+        elif step == "date":
+            event_date = parse_festival_date(text)
+            if not event_date:
+                pending_input[user_id] = state
+                await event.respond("❌ Не понял дату. Пример: <code>2026-10-05</code> или <code>05.10.2026</code>.", parse_mode='html')
+                return
+            updates["event_date"] = event_date
+        elif step == "logo":
+            if event.media:
+                updates["logo_path"] = await save_festival_logo(event, festival_id=festival_id)
+            elif text.lower() in FEST_SKIP_WORDS:
+                updates["logo_path"] = None
+            else:
+                pending_input[user_id] = state
+                await event.respond("❌ Отправьте картинку или напишите <code>-</code>, чтобы использовать 3.jpg.", parse_mode='html')
+                return
+        await update_festival(festival_id, **updates)
+        pending_input.pop(user_id, None)
+        await event.respond("✅ Фест обновлён.")
+        await show_festival_card(event, festival_id)
+        return
+    pending_input.pop(user_id, None)
+    await event.respond("⚠️ Неизвестное действие, начните заново.", buttons=MAIN_MENU)
 
 
 # ══════════════════════════════════════════════════════
 #  ОБРАБОТЧИКИ ГЛАВНОГО МЕНЮ
 # ══════════════════════════════════════════════════════
 
-@bot.on(events.NewMessage(pattern='/start'))
+@bot.on(events.NewMessage(pattern=r'^/(?:start|menu)$'))
 async def start_handler(event):
+    pending_input.pop(event.sender_id, None)
     if await is_admin(event.sender_id):
-        await event.respond(
-            "👋 <b>Панель управления MUZA</b>\n\n"
-            "📋 <b>Очередь</b> — обзор и модерация постов\n"
-            "📊 <b>Статистика</b> — счётчики\n"
-            "🔍 <b>Спам-слова</b> — просмотр фильтра\n"
-            "⚙️ — настройки (источники, админы)",
-            parse_mode='html', buttons=MAIN_MENU
-        )
+        await send_main_menu(event)
     else:
         await event.respond(f"⛔ Доступ запрещен. Ваш ID: <code>{event.sender_id}</code>", parse_mode='html')
 
 
 @bot.on(events.NewMessage(pattern='📋 Очередь'))
 async def queue_handler(event):
+    pending_input.pop(event.sender_id, None)
     if not await is_admin(event.sender_id):
         return
     await send_post_preview(event, offset=0, edit=False)
@@ -235,23 +592,27 @@ async def queue_handler(event):
 
 @bot.on(events.NewMessage(pattern='📊 Статистика'))
 async def stats_handler(event):
+    pending_input.pop(event.sender_id, None)
     if not await is_admin(event.sender_id):
         return
     async with aiosqlite.connect(DB_NAME) as db:
         pending = (await (await db.execute("SELECT COUNT(*) FROM queue WHERE status = 'pending'")).fetchone())[0]
         published = (await (await db.execute("SELECT COUNT(*) FROM queue WHERE status = 'published'")).fetchone())[0]
         spam_count = (await (await db.execute("SELECT COUNT(*) FROM spam_words")).fetchone())[0]
+    fest_count = len(await get_upcoming_festivals(datetime.date.today().isoformat()))
     await event.respond(
         f"📊 <b>Статистика</b>\n\n"
         f"📋 В очереди: <b>{pending}</b>\n"
         f"✅ Опубликовано: <b>{published}</b>\n"
-        f"🚫 Спам-слов в фильтре: <b>{spam_count}</b>",
+        f"🚫 Спам-слов в фильтре: <b>{spam_count}</b>\n"
+        f"🎪 Фестов в списке: <b>{fest_count}</b>",
         parse_mode='html', buttons=MAIN_MENU
     )
 
 
 @bot.on(events.NewMessage(pattern='🔍 Спам-слова'))
 async def spam_words_list_handler(event):
+    pending_input.pop(event.sender_id, None)
     if not await is_admin(event.sender_id):
         return
     words = await get_spam_words()
@@ -266,14 +627,133 @@ async def spam_words_list_handler(event):
         await event.respond("🚫 Спам-фильтр пуст.", buttons=MAIN_MENU)
 
 
+
+
+@bot.on(events.NewMessage(pattern=r'^(?:🎪\ufe0f?\s*)?Фесты\s*$'))
+async def festivals_menu_handler(event):
+    pending_input.pop(event.sender_id, None)
+    if not await is_admin(event.sender_id):
+        return
+    await show_festivals(event, edit=False)
+
 @bot.on(events.NewMessage(pattern='⚙️'))
 async def settings_handler(event):
+    pending_input.pop(event.sender_id, None)
     if not await is_admin(event.sender_id):
         return
     await event.respond(
         "⚙️ <b>Настройки</b>\n\nВыберите раздел:",
         parse_mode='html', buttons=SETTINGS_MENU
     )
+
+
+
+
+# ══════════════════════════════════════════════════════
+#  CALLBACK: ФЕСТЫ
+# ══════════════════════════════════════════════════════
+
+@bot.on(events.CallbackQuery(pattern=b'fest:list'))
+async def festivals_list_callback(event):
+    if not await is_admin(event.sender_id):
+        await event.answer("⛔ Нет доступа")
+        return
+    await show_festivals(event, edit=True)
+    await event.answer()
+
+@bot.on(events.CallbackQuery(pattern=b'fest:publish_digest'))
+async def fest_publish_digest_callback(event):
+    if not await is_admin(event.sender_id):
+        await event.answer("⛔ Нет доступа")
+        return
+    await set_force_publish_fest_digest(True)
+    await event.answer("📢 Команда на публикацию дайджеста отправлена! Пост выйдет в течение минуты.", alert=True)
+
+@bot.on(events.CallbackQuery(pattern=b'fest:back_main'))
+async def festivals_back_main_callback(event):
+    if not await is_admin(event.sender_id):
+        await event.answer("⛔ Нет доступа")
+        return
+    await event.edit(MAIN_MENU_TEXT, parse_mode='html', buttons=MAIN_MENU)
+    await event.answer()
+
+@bot.on(events.CallbackQuery(pattern=b'fest:add'))
+async def festival_add_callback(event):
+    if not await is_admin(event.sender_id):
+        await event.answer("⛔ Нет доступа")
+        return
+    pending_input[event.sender_id] = {"type": "festival_new", "step": "name", "data": {}}
+    await event.answer()
+    await prompt_festival_step(event, pending_input[event.sender_id])
+
+@bot.on(events.CallbackQuery(pattern=rb'fest:view:(\d+)'))
+async def festival_view_callback(event):
+    if not await is_admin(event.sender_id):
+        await event.answer("⛔ Нет доступа")
+        return
+    festival_id = int(event.pattern_match.group(1))
+    await event.answer()
+    await show_festival_card(event, festival_id)
+
+@bot.on(events.CallbackQuery(pattern=rb'fest:edit:(\d+):(name|description|link|date|logo)'))
+async def festival_edit_callback(event):
+    if not await is_admin(event.sender_id):
+        await event.answer("⛔ Нет доступа")
+        return
+    festival_id = int(event.pattern_match.group(1))
+    field = event.pattern_match.group(2).decode()
+    pending_input[event.sender_id] = festival_state_for_edit(festival_id, field)
+    await event.answer()
+    await prompt_festival_step(event, pending_input[event.sender_id])
+
+@bot.on(events.CallbackQuery(pattern=rb'fest:newedit:(name|description|link|date|logo)'))
+async def festival_new_edit_callback(event):
+    if not await is_admin(event.sender_id):
+        await event.answer("⛔ Нет доступа")
+        return
+    field = event.pattern_match.group(1).decode()
+    state = pending_input.get(event.sender_id)
+    if not isinstance(state, dict) or state.get("type") != "festival_new":
+        state = {"type": "festival_new", "step": field, "data": {}}
+    state["step"] = field
+    pending_input[event.sender_id] = state
+    await event.answer()
+    await prompt_festival_step(event, state)
+
+@bot.on(events.CallbackQuery(pattern=b'fest:save_new'))
+async def festival_save_new_callback(event):
+    if not await is_admin(event.sender_id):
+        await event.answer("⛔ Нет доступа")
+        return
+    state = pending_input.get(event.sender_id)
+    data = dict(state.get("data") or {}) if isinstance(state, dict) else {}
+    if not data.get("name") or not data.get("event_date"):
+        await event.answer("Заполните название и дату", alert=True)
+        return
+    festival_id = await add_festival(data.get("name"), data.get("description", ""), data.get("telegram_url", ""), data.get("event_date"), data.get("logo_path"))
+    pending_input.pop(event.sender_id, None)
+    await event.answer("Фест сохранён", alert=True)
+    await event.respond("✅ Фест сохранён.")
+    await show_festival_card(event, festival_id)
+
+@bot.on(events.CallbackQuery(pattern=b'fest:cancel_new'))
+async def festival_cancel_new_callback(event):
+    if not await is_admin(event.sender_id):
+        await event.answer("⛔ Нет доступа")
+        return
+    pending_input.pop(event.sender_id, None)
+    await event.edit("❌ Добавление феста отменено.", buttons=[[Button.inline("◀ К списку фестов", data="fest:list")]])
+    await event.answer()
+
+@bot.on(events.CallbackQuery(pattern=rb'fest:delete:(\d+)'))
+async def festival_delete_callback(event):
+    if not await is_admin(event.sender_id):
+        await event.answer("⛔ Нет доступа")
+        return
+    festival_id = int(event.pattern_match.group(1))
+    ok = await delete_festival(festival_id)
+    await event.answer("Удалено" if ok else "Не найдено", alert=True)
+    await show_festivals(event, edit=False)
 
 
 # ══════════════════════════════════════════════════════
@@ -384,8 +864,9 @@ async def settings_back_handler(event):
     if not await is_admin(event.sender_id):
         return
     await event.edit(
-        "👋 <b>Панель управления MUZA</b>\n\nИспользуйте кнопки меню ниже.",
-        parse_mode='html'
+        MAIN_MENU_TEXT,
+        parse_mode='html',
+        buttons=MAIN_MENU
     )
     await event.answer()
 
@@ -417,7 +898,7 @@ async def show_sources_by_type(event, source_type, edit=False):
 
     if source_type == 'rewrite':
         title = "✏️ Источники с ИИ"
-        desc = "AI рерайт текста + публикация по расписанию (каждые 2 часа)"
+        desc = "AI рерайт текста + премодерка; автопубликация по 1 посту в 9/13/17/21 МСК"
     else:
         title = "🔁 Репосты"
         desc = "Пересылка без изменений (после модерации)"
@@ -507,20 +988,37 @@ async def source_apply_handler(event):
     try:
         # Убиваем старый процесс listener (если есть)
         if sys.platform == 'win32':
-            subprocess.Popen(
+            await asyncio.to_thread(
+                subprocess.run,
                 'taskkill /F /FI "WINDOWTITLE eq listener*" >nul 2>&1 & '
                 'start "listener" /min python listener.py',
-                shell=True, cwd=os.path.dirname(__file__) or '.'
+                shell=True,
+                cwd=os.path.dirname(__file__) or '.',
+                check=True
             )
         else:
-            subprocess.Popen(
-                'systemctl --user restart anime-listener.service',
-                shell=True, cwd=os.path.dirname(__file__) or '.'
+            await asyncio.to_thread(
+                subprocess.run,
+                ['sudo', '-n', '/usr/bin/systemctl', 'restart', 'anime-forwarder-listener.service'],
+                cwd=os.path.dirname(__file__) or '.',
+                check=True,
+                capture_output=True,
+                text=True
             )
 
         await event.edit(
             "✅ <b>Listener перезапущен!</b>\n\n"
             "Новые каналы-источники активны.",
+            parse_mode='html',
+            buttons=[[Button.inline("◀ Назад в настройки", data="settings:back_settings")]]
+        )
+    except subprocess.CalledProcessError as e:
+        error_text = (e.stderr or e.stdout or str(e)).strip()
+        if len(error_text) > 500:
+            error_text = error_text[:500] + "..."
+        await event.edit(
+            f"❌ <b>Ошибка перезапуска:</b>\n<code>{error_text}</code>\n\n"
+            "Перезапустите listener.py вручную.",
             parse_mode='html',
             buttons=[[Button.inline("◀ Назад в настройки", data="settings:back_settings")]]
         )
@@ -617,20 +1115,29 @@ async def admin_add_handler(event):
 @bot.on(events.NewMessage(pattern='/cancel'))
 async def cancel_handler(event):
     if event.sender_id in pending_input:
-        del pending_input[event.sender_id]
+        pending_input.pop(event.sender_id, None)
         await event.respond("❌ Действие отменено.", buttons=MAIN_MENU)
 
 
 @bot.on(events.NewMessage())
 async def input_handler(event):
-    """Обработка текстового ввода для добавления источников и админов."""
+    """Обработка текстового ввода для добавления источников, админов и фестов."""
+    text = (event.raw_text or event.text or "").strip()
+    if text in MAIN_MENU_TEXTS:
+        pending_input.pop(event.sender_id, None)
+        return
+
     if event.sender_id not in pending_input:
         return
     if not await is_admin(event.sender_id):
         return
 
+    action = pending_input.get(event.sender_id)
+    if isinstance(action, dict) and str(action.get("type", "")).startswith("festival"):
+        await handle_festival_input(event, action)
+        return
+
     action = pending_input.pop(event.sender_id)
-    text = event.text.strip()
 
     if action.startswith("add_source:"):
         # Добавляем канал-источник с заранее известным типом
@@ -675,9 +1182,19 @@ async def input_handler(event):
         ok = await add_admin(new_admin_id)
         if ok:
             await load_admin_ids()  # обновляем кэш
+            delivered, _ = await send_menu_to_admin(
+                new_admin_id,
+                "✅ Вам выдан доступ к админ-панели MUZA.\n\n" + MAIN_MENU_TEXT,
+            )
+            delivery_note = (
+                "\n\n📨 Кнопки меню отправлены новому админу."
+                if delivered
+                else "\n\n⚠️ Не смог сразу отправить ему кнопки. Пусть напишет боту /start или /menu."
+            )
             await event.respond(
                 f"✅ Админ <code>{new_admin_id}</code> добавлен!\n"
-                "Теперь он имеет полный доступ к панели.",
+                "Теперь он имеет полный доступ к панели."
+                f"{delivery_note}",
                 parse_mode='html', buttons=MAIN_MENU
             )
         else:
@@ -702,7 +1219,7 @@ async def help_handler(event):
         "🔍 <b>Спам-слова</b> — текущий список фильтра\n"
         "📊 <b>Статистика</b> — счётчики постов\n"
         "⚙️ — управление источниками и админами\n\n"
-        "<i>Авто-постинг: каждые 2 часа, тишина 23:00–07:00 МСК.\n"
+        "<i>Авто-постинг: по 1 посту в 9/13/17/21 МСК, в очереди держатся 20 самых свежих.\n"
         "Спам-фильтр самообучается при нажатии 🚫.</i>",
         parse_mode='html', buttons=MAIN_MENU
     )
