@@ -481,7 +481,7 @@ async def get_post_by_id(post_id):
     """Получить пост по ID."""
     async with aiosqlite.connect(DB_NAME) as db:
         row = await (await db.execute(
-            "SELECT id, source_channel, original_text, media_paths, group_id, created_at, post_type, forward_msg_ids, rewritten_text "
+            "SELECT id, source_channel, original_text, media_paths, group_id, created_at, post_type, forward_msg_ids, rewritten_text, status "
             "FROM queue WHERE id = ?", (post_id,)
         )).fetchone()
         if row:
@@ -490,7 +490,8 @@ async def get_post_by_id(post_id):
                 "media": json.loads(row[3]), "group_id": row[4], "created_at": row[5],
                 "post_type": row[6] or 'rewrite',
                 "forward_msg_ids": json.loads(row[7]) if row[7] else None,
-                "rewritten_text": row[8]
+                "rewritten_text": row[8],
+                "status": row[9]
             }
     return None
 

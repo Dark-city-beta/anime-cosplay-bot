@@ -65,6 +65,13 @@ client = TelegramClient(
 
 MAX_CAPTION_LENGTH = 1024
 
+# Таймауты Telegram-операций: подключение и отправка поста (с запасом на загрузку видео)
+CONNECT_TIMEOUT = 60
+SEND_TIMEOUT = 15 * 60
+# Если цикл публикации не проходил дольше этого, процесс выходит и systemd его перезапускает
+LOOP_STALL_LIMIT = 90 * 60
+_last_loop_tick = time.monotonic()
+
 FEST_ASSETS_DIR = os.path.join(os.path.dirname(__file__) or '.', 'fest_assets')
 FEST_DIGEST_IMAGES = {
     0: os.path.join(FEST_ASSETS_DIR, 'digest_monday.jpg'),
@@ -145,21 +152,22 @@ async def ensure_client_connected():
         return
 
     logger.warning("⚠️ Клиент Telethon отключен, переподключаюсь...")
-    await client.connect()
-    if not await client.is_user_authorized():
-        await client.start(phone=config['phone_number'])
+    # Без таймаута переподключение может висеть вечно (так scheduler простоял 21–26.11.2026)
+    await asyncio.wait_for(client.connect(), CONNECT_TIMEOUT)
+    if not await asyncio.wait_for(client.is_user_authorized(), CONNECT_TIMEOUT):
+        await asyncio.wait_for(client.start(phone=config['phone_number']), CONNECT_TIMEOUT)
     logger.info("✅ Клиент Telethon снова подключен.")
 
 
 async def call_with_retry(action_name, coroutine_factory, attempts=2):
-    """Повторить Telegram-операцию после переподключения при сетевом сбое."""
+    """Повторить Telegram-операцию после переподключения при сетевом сбое или зависании."""
     last_error = None
 
     for attempt in range(1, attempts + 1):
         try:
             await ensure_client_connected()
-            return await coroutine_factory()
-        except (ConnectionError, OSError) as exc:
+            return await asyncio.wait_for(coroutine_factory(), SEND_TIMEOUT)
+        except (ConnectionError, OSError, asyncio.TimeoutError) as exc:
             last_error = exc
             logger.warning(
                 f"⚠️ {action_name}: попытка {attempt}/{attempts} не удалась: {exc}"
@@ -622,7 +630,20 @@ async def get_next_repost_post():
     return None
 
 
+async def stall_watchdog():
+    """Страховка от любых зависаний: перезапуск процесса через systemd (Restart=always)."""
+    while True:
+        await asyncio.sleep(60)
+        stalled = time.monotonic() - _last_loop_tick
+        if stalled > LOOP_STALL_LIMIT:
+            logger.error(f"❌ Цикл публикации не проходил {int(stalled // 60)} мин — перезапускаю scheduler.")
+            for handler in logger.handlers:
+                handler.flush()
+            os._exit(1)
+
+
 async def main():
+    global _last_loop_tick
     logger.info("🚀 Scheduler (умный публикатор v2) запущен...")
     logger.info(f"   Рерайт: {len(REWRITE_SLOTS)} слота/день: {REWRITE_SLOTS} МСК, модели: {MODEL_NAMES}")
     logger.info("   Репосты: сразу после появления в repost-источнике")
@@ -632,8 +653,10 @@ async def main():
     if stuck:
         logger.info(f"♻️ Вернул в очередь {stuck} rewrite-пост(ов), зависших в публикации после перезапуска.")
     await client.start(phone=config['phone_number'])
+    asyncio.get_running_loop().create_task(stall_watchdog())
 
     while True:
+        _last_loop_tick = time.monotonic()
         try:
             now = get_msk_time()
             await publish_festival_jobs(now)
@@ -661,10 +684,12 @@ async def main():
                 no_rewrite = forced_skip_rewrite
                 if forced_post_id:
                     post = await get_post_by_id(forced_post_id)
-                    if post:
+                    # Удалённые/вытесненные посты остаются в базе со своим статусом — их не публикуем
+                    if post and post.get('status') in ('pending', 'publishing'):
                         logger.info(f"🎯 Публикую конкретный пост #{forced_post_id}")
                     else:
-                        logger.warning(f"⚠️ Запрошенный пост #{forced_post_id} не найден, сбрасываю флаг force publish.")
+                        reason = f"статус {post.get('status')}" if post else "не найден"
+                        logger.warning(f"⚠️ Запрошенный пост #{forced_post_id} {reason}, сбрасываю флаг force publish.")
                         await set_force_publish(False)
                         is_forced = False
                 if not is_forced:
@@ -711,7 +736,11 @@ async def main():
                     published = await publish_post(post, skip_rewrite=no_rewrite, allow_raw_fallback=is_forced)
                     if published and rewrite_slot_to_mark is not None and post.get('post_type', 'rewrite') == 'rewrite':
                         await mark_rewrite_slot_used(rewrite_slot_to_mark)
-                    if is_forced and published:
+                    if is_forced:
+                        # Ручная публикация — одна попытка: при неудаче не повторяем каждую минуту,
+                        # иначе приказ блокирует слоты расписания
+                        if not published:
+                            logger.warning(f"⚠️ Ручная публикация поста #{post['id']} не удалась — нажмите «Опубликовать» ещё раз.")
                         await set_force_publish(False)
                 else:
                     logger.info("📭 Очередь пуста, нечего постить.")
